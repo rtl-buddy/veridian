@@ -476,9 +476,14 @@ fn culprit_lines(text: &Rope, bpos: usize) -> Vec<usize> {
         char_idx -= 1;
     }
     let before = text.char_to_line(char_idx.saturating_sub(1));
-    let above = (0..stop_line).rev().find(|&line_idx| !is_blank(text, line_idx));
+    let above = (0..stop_line)
+        .rev()
+        .find(|&line_idx| !is_blank(text, line_idx));
     let mut lines = Vec::new();
-    for line_idx in vec![Some(before), Some(stop_line), above].into_iter().flatten() {
+    for line_idx in vec![Some(before), Some(stop_line), above]
+        .into_iter()
+        .flatten()
+    {
         if !is_blank(text, line_idx) && !lines.contains(&line_idx) {
             lines.push(line_idx);
         }

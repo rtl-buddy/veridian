@@ -388,45 +388,64 @@ pub fn parse(
                         // without a position the parser ran off the end of the text
                         let bpos = trace.map_or(text.len_bytes(), |(_, bpos)| bpos);
                         let candidates = culprit_lines(&text, bpos);
-                        if !reverted_change {
-                            reverted_change = true;
-                            if let Some(range) = last_change_range {
-                                // the lines of the last edit are the likeliest culprit
-                                let first = range.start.line as usize;
-                                let last = min(range.end.line as usize + 1, text.len_lines());
-                                let mut reverted = false;
-                                for line_idx in first..last {
-                                    reverted |= blank_line(&mut text, line_idx);
-                                }
-                                if reverted {
-                                    parse_iterations += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                        // Blank the likeliest line and parse again. Before that, see
-                        // whether one of the other candidates alone makes the text
-                        // parse: that keeps everything else in the tree.
                         let line_idx = match candidates.first() {
                             Some(&line_idx) => line_idx,
                             None => return None,
                         };
-                        for &other in &candidates[1..] {
-                            let mut trial = text.clone();
-                            blank_line(&mut trial, other);
-                            if let Ok((syntax_tree, _)) = parse_sv_str(
+                        let parses = |trial: &Rope| {
+                            parse_sv_str(
                                 &trial.to_string(),
                                 uri.to_file_path().unwrap(),
                                 &HashMap::new(),
                                 &includes,
                                 false,
                                 false,
-                            ) {
+                            )
+                            .ok()
+                            .map(|(syntax_tree, _)| syntax_tree)
+                        };
+                        // See whether a small removal makes the text parse, which
+                        // keeps everything else in the tree. On the first error, the
+                        // lines of the last edit are the likeliest culprit: try the
+                        // text without them, then without them and one candidate.
+                        // They are only tried, never removed for good: an edit on a
+                        // line such as `endmodule` is not the cause of an error
+                        // elsewhere, and without that line the module is lost.
+                        let mut trials = Vec::new();
+                        if !reverted_change {
+                            reverted_change = true;
+                            if let Some(range) = last_change_range {
+                                let mut reverted = text.clone();
+                                let first = range.start.line as usize;
+                                let last = min(range.end.line as usize + 1, text.len_lines());
+                                let mut changed = false;
+                                for line_idx in first..last {
+                                    changed |= blank_line(&mut reverted, line_idx);
+                                }
+                                if changed {
+                                    trials.push(reverted.clone());
+                                    for &candidate in &candidates {
+                                        let mut trial = reverted.clone();
+                                        if blank_line(&mut trial, candidate) {
+                                            trials.push(trial);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for &other in &candidates[1..] {
+                            let mut trial = text.clone();
+                            blank_line(&mut trial, other);
+                            trials.push(trial);
+                        }
+                        for trial in &trials {
+                            if let Some(syntax_tree) = parses(trial) {
                                 debug!("parse complete of {}", uri);
                                 return Some(syntax_tree);
                             }
                         }
-                        // every retry blanks a line that had text, so the loop ends
+                        // None does: blank the first candidate, which the next turn of
+                        // this loop parses. It had text, so the loop ends.
                         blank_line(&mut text, line_idx);
                         parse_iterations += 1;
                     }
@@ -741,6 +760,37 @@ endmodule"#;
         let defs: Vec<String> = top.defs().iter().map(|d| d.ident()).collect();
         assert!(defs.contains(&"stage".to_owned()), "{:?}", defs);
         assert!(!defs.contains(&"sta".to_owned()), "{:?}", defs);
+    }
+
+    #[test]
+    fn test_recovery_keeps_edited_line_that_is_not_the_cause() {
+        // the last edit was on `endmodule`; the error is the missing `;` above
+        let url = Url::parse("file:///test.sv").unwrap();
+        let text = "module test;\n  logic abc\n  logic def;\nendmodule ";
+        let edit = Some(Range::new(Position::new(3, 9), Position::new(3, 10)));
+        let tree = parse(&Rope::from_str(text), &url, &edit, &Vec::new()).unwrap();
+        let scopes = get_scopes(&tree, &url).unwrap();
+        let test = &scopes.scopes()[0];
+        assert_eq!(test.ident(), "test");
+        let defs: Vec<String> = test.defs().iter().map(|d| d.ident()).collect();
+        assert_eq!(defs, vec!["def".to_owned()]);
+    }
+
+    #[test]
+    fn test_recovery_reverts_edit_and_one_more_line() {
+        // two unfinished lines, the last edit on the second: both must go and
+        // the declaration between them must stay
+        let url = Url::parse("file:///test.sv").unwrap();
+        let text = "module test;\n  logic abc\n  logic def;\n  logic ghi\nendmodule";
+        let edit = Some(Range::new(Position::new(3, 10), Position::new(3, 11)));
+        let tree = parse(&Rope::from_str(text), &url, &edit, &Vec::new()).unwrap();
+        let scopes = get_scopes(&tree, &url).unwrap();
+        let defs: Vec<String> = scopes.scopes()[0]
+            .defs()
+            .iter()
+            .map(|d| d.ident())
+            .collect();
+        assert_eq!(defs, vec!["def".to_owned()]);
     }
 
     #[test]

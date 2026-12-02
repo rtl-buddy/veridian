@@ -374,6 +374,7 @@ pub fn parse(
             &HashMap::new(),
             &includes,
             false,
+            false,
         ) {
             Ok((syntax_tree, _)) => {
                 debug!("parse complete of {}", uri);
@@ -383,28 +384,52 @@ pub fn parse(
             Err(err) => {
                 match err {
                     // syntax error
-                    sv_parser::Error::Parse(trace) => match trace {
-                        Some((_, bpos)) => {
-                            let mut line_start = text.byte_to_line(bpos);
-                            let mut line_end = text.byte_to_line(bpos) + 1;
-                            if !reverted_change {
-                                if let Some(range) = last_change_range {
-                                    line_start = range.start.line as usize;
-                                    line_end = range.end.line as usize + 1;
-                                    reverted_change = true;
+                    sv_parser::Error::Parse(trace) => {
+                        // without a position the parser ran off the end of the text
+                        let bpos = trace.map_or(text.len_bytes(), |(_, bpos)| bpos);
+                        let candidates = culprit_lines(&text, bpos);
+                        if !reverted_change {
+                            reverted_change = true;
+                            if let Some(range) = last_change_range {
+                                // the lines of the last edit are the likeliest culprit
+                                let first = range.start.line as usize;
+                                let last = min(range.end.line as usize + 1, text.len_lines());
+                                let mut reverted = false;
+                                for line_idx in first..last {
+                                    reverted |= blank_line(&mut text, line_idx);
+                                }
+                                if reverted {
+                                    parse_iterations += 1;
+                                    continue;
                                 }
                             }
-                            for line_idx in line_start..line_end {
-                                let line = text.line(line_idx);
-                                let start_char = text.line_to_char(line_idx);
-                                let line_length = line.len_chars();
-                                text.remove(start_char..(start_char + line_length - 1));
-                                text.insert(start_char, &" ".to_owned().repeat(line_length));
-                            }
-                            parse_iterations += 1;
                         }
-                        None => return None,
-                    },
+                        // Blank the likeliest line and parse again. Before that, see
+                        // whether one of the other candidates alone makes the text
+                        // parse: that keeps everything else in the tree.
+                        let line_idx = match candidates.first() {
+                            Some(&line_idx) => line_idx,
+                            None => return None,
+                        };
+                        for &other in &candidates[1..] {
+                            let mut trial = text.clone();
+                            blank_line(&mut trial, other);
+                            if let Ok((syntax_tree, _)) = parse_sv_str(
+                                &trial.to_string(),
+                                uri.to_file_path().unwrap(),
+                                &HashMap::new(),
+                                &includes,
+                                false,
+                                false,
+                            ) {
+                                debug!("parse complete of {}", uri);
+                                return Some(syntax_tree);
+                            }
+                        }
+                        // every retry blanks a line that had text, so the loop ends
+                        blank_line(&mut text, line_idx);
+                        parse_iterations += 1;
+                    }
                     // include error, take the include path from the error message and
                     // add it as an include dir for the next parser invocation
                     sv_parser::Error::Include { source: x } => {
@@ -433,6 +458,59 @@ pub fn parse(
         }
     }
     None
+}
+
+/// The lines that may hold the cause of a syntax error at byte `bpos`, likeliest
+/// first, without the lines that are already blank.
+///
+/// sv-parser reports how far it got, which is at or after the mistake: in
+/// `logic abc\nendmodule` it stops on `endmodule`, and the line to drop is
+/// `logic abc`. So the candidates are the last line with text before `bpos`
+/// once whitespace is stepped over, the line of `bpos` itself, and the last
+/// line with text above that one.
+fn culprit_lines(text: &Rope, bpos: usize) -> Vec<usize> {
+    let bpos = min(bpos, text.len_bytes());
+    let stop_line = min(text.byte_to_line(bpos), text.len_lines() - 1);
+    let mut char_idx = text.byte_to_char(bpos);
+    while char_idx > 0 && text.char(char_idx - 1).is_whitespace() {
+        char_idx -= 1;
+    }
+    let before = text.char_to_line(char_idx.saturating_sub(1));
+    let above = (0..stop_line).rev().find(|&line_idx| !is_blank(text, line_idx));
+    let mut lines = Vec::new();
+    for line_idx in vec![Some(before), Some(stop_line), above].into_iter().flatten() {
+        if !is_blank(text, line_idx) && !lines.contains(&line_idx) {
+            lines.push(line_idx);
+        }
+    }
+    lines
+}
+
+/// The number of characters of a line before its line break.
+fn content_len(line: RopeSlice) -> usize {
+    let mut content = line.len_chars();
+    while content > 0 && matches!(line.char(content - 1), '\n' | '\r') {
+        content -= 1;
+    }
+    content
+}
+
+fn is_blank(text: &Rope, line_idx: usize) -> bool {
+    let line = text.line(line_idx);
+    line.chars().take(content_len(line)).all(|c| c == ' ')
+}
+
+/// Replace every character of a line, except its line break, with a space,
+/// keeping the length of the text. Returns whether anything changed.
+fn blank_line(text: &mut Rope, line_idx: usize) -> bool {
+    if line_idx >= text.len_lines() || is_blank(text, line_idx) {
+        return false;
+    }
+    let content = content_len(text.line(line_idx));
+    let start_char = text.line_to_char(line_idx);
+    text.remove(start_char..(start_char + content));
+    text.insert(start_char, &" ".repeat(content));
+    true
 }
 
 //TODO: add bounds checking for utf8<->utf16 conversions
@@ -621,5 +699,48 @@ endmodule"#;
         let doc = Rope::from_str(&text);
         assert!(parse(&doc, &Url::from_file_path(d).unwrap(), &None, &Vec::new()).is_some(),);
         // TODO: add missing header test
+    }
+
+    /// The tree of `text` after recovery, as the names of its scopes.
+    fn recovered_scopes(text: &str) -> Option<Vec<String>> {
+        let url = Url::parse("file:///test.sv").unwrap();
+        let tree = parse(&Rope::from_str(text), &url, &None, &Vec::new())?;
+        let scopes = get_scopes(&tree, &url)?;
+        Some(scopes.scopes().iter().map(|s| s.ident()).collect())
+    }
+
+    #[test]
+    fn test_recovery_last_line_without_line_break() {
+        // the parser stops on `endmodule`, the last line, which has no line
+        // break: blanking it must not grow the text and retry forever
+        let scopes = recovered_scopes("module test;\n  logic abc\nendmodule");
+        assert_eq!(scopes, Some(vec!["test".to_owned()]));
+    }
+
+    #[test]
+    fn test_recovery_keeps_lines_around_unfinished_statement() {
+        // the parser stops on `end`, one line after the unfinished statement
+        let text = r#"module top(input logic clk, input logic [3:0] a, output logic [3:0] q);
+  logic [3:0] stage;
+  always_ff @(posedge clk) begin
+    stage <= a;
+    q <= stage;
+    sta
+  end
+endmodule"#;
+        let url = Url::parse("file:///test.sv").unwrap();
+        let tree = parse(&Rope::from_str(text), &url, &None, &Vec::new()).unwrap();
+        let scopes = get_scopes(&tree, &url).unwrap();
+        let top = &scopes.scopes()[0];
+        assert_eq!(top.ident(), "top");
+        let defs: Vec<String> = top.defs().iter().map(|d| d.ident()).collect();
+        assert!(defs.contains(&"stage".to_owned()), "{:?}", defs);
+        assert!(!defs.contains(&"sta".to_owned()), "{:?}", defs);
+    }
+
+    #[test]
+    fn test_recovery_ends_on_text_that_never_parses() {
+        // no line of this is SystemVerilog: recovery blanks them all and stops
+        assert_eq!(recovered_scopes("$$$ @@@\n))) (((\n%%%"), Some(vec![]));
     }
 }

@@ -86,7 +86,8 @@ jobs:
               with:
                   command: fmt
                   args: --all -- --check
-            - uses: actions-rs/clippy-check@v1
+            - name: Run cargo clippy
+              uses: actions-rs/cargo@v1
               with:
-                  token: ${{ secrets.GITHUB_TOKEN }}
+                  command: clippy
                   args: --all-features -- -D warnings
